@@ -1,0 +1,328 @@
+// ==UserScript==
+// @name         超贤科技网课自动连播2
+// @namespace    https://cqcst.chaoxiankeji.com
+// @version      0.2.0
+// @description  自动播放章节视频，结束后跳转下一章（正常速度）。支持静音开关，带诊断面板。
+// @author       WorkBuddy
+// @match        *://cqcst.chaoxiankeji.com/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  var CFG = {
+    nextDelay: 3500,
+    pollMs: 1000,
+    switchWaitMs: 4000,
+    maxLogs: 30,
+    muteKey: 'cx_mute_enabled'
+  };
+
+  var video = null;
+  var items = [];
+  var current = -1;
+  var timer = null;
+  var running = true;
+  var endedHandled = false;
+  var switchPending = false;
+  var muteEnabled = false;
+  var logs = [];
+  var statusEl, chapterEl, videoEl, logEl, muteBtn;
+
+  function now() {
+    return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  }
+
+  function log(msg) {
+    logs.push('[' + now() + '] ' + msg);
+    if (logs.length > CFG.maxLogs) logs.shift();
+    if (logEl) {
+      logEl.textContent = logs.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    console.log('[超贤刷课] ' + msg);
+  }
+
+  function updatePanel() {
+    if (!statusEl) return;
+    statusEl.textContent = running ? '运行中' : '已停止';
+    statusEl.style.color = running ? '#0F6E56' : '#A32D2D';
+    chapterEl.textContent = items.length ? (current + 1) + ' / ' + items.length : '未识别';
+    if (video) {
+      var dur = isFinite(video.duration) ? Math.round(video.duration) + 's' : '?';
+      videoEl.textContent = (video.paused ? '暂停' : '播放中') + ' · ' +
+        Math.round(video.currentTime) + '/' + dur;
+    } else {
+      videoEl.textContent = '未找到 video 元素';
+    }
+  }
+
+  function renderMuteBtn() {
+    if (!muteBtn) return;
+    muteBtn.textContent = muteEnabled ? '静音：开' : '静音：关';
+    muteBtn.style.color = muteEnabled ? '#0F6E56' : '';
+    muteBtn.style.background = muteEnabled ? '#E1F5EE' : '#F1EFE8';
+  }
+
+  function applyMute() {
+    if (video) video.muted = muteEnabled;
+  }
+
+  function toggleMute() {
+    muteEnabled = !muteEnabled;
+    try { localStorage.setItem(CFG.muteKey, muteEnabled ? '1' : '0'); } catch (e) { }
+    applyMute();
+    renderMuteBtn();
+    log(muteEnabled ? '已开启静音（后续视频将默认静音）' : '已关闭静音');
+  }
+
+  function createPanel() {
+    if (document.getElementById('cx-auto-panel')) return;
+    var panel = document.createElement('div');
+    panel.id = 'cx-auto-panel';
+    panel.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;width:340px;' +
+      'background:#fff;color:#2C2C2A;border:1px solid #D3D1C7;border-radius:12px;' +
+      'padding:12px;font:13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;' +
+      'box-shadow:0 4px 16px rgba(0,0,0,.12)';
+    panel.innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+        '<strong style="font-weight:500;font-size:14px">超贤网课自动连播</strong>' +
+        '<button id="cx-toggle" style="border:1px solid #D3D1C7;background:#F1EFE8;border-radius:6px;cursor:pointer;padding:2px 8px">收起</button>' +
+      '</div>' +
+      '<div id="cx-body">' +
+        '<div>状态：<span id="cx-status">初始化</span>　章节：<span id="cx-chapter">-</span></div>' +
+        '<div>视频：<span id="cx-video">-</span></div>' +
+        '<div style="margin:8px 0 4px;display:flex;gap:6px">' +
+          '<button id="cx-stop" style="flex:1;border:1px solid #D3D1C7;background:#F1EFE8;border-radius:6px;cursor:pointer;padding:4px">暂停脚本</button>' +
+          '<button id="cx-mute" style="flex:1;border:1px solid #D3D1C7;background:#F1EFE8;border-radius:6px;cursor:pointer;padding:4px">静音：关</button>' +
+          '<button id="cx-diag" style="flex:1;border:1px solid #D3D1C7;background:#F1EFE8;border-radius:6px;cursor:pointer;padding:4px">诊断信息</button>' +
+        '</div>' +
+        '<div id="cx-log" style="max-height:150px;overflow:auto;background:#F1EFE8;border-radius:6px;padding:6px;font:11px/1.5 monospace;white-space:pre-wrap"></div>' +
+      '</div>';
+    document.body.appendChild(panel);
+    statusEl = document.getElementById('cx-status');
+    chapterEl = document.getElementById('cx-chapter');
+    videoEl = document.getElementById('cx-video');
+    logEl = document.getElementById('cx-log');
+    document.getElementById('cx-toggle').onclick = function () {
+      var b = document.getElementById('cx-body');
+      b.style.display = b.style.display === 'none' ? '' : 'none';
+    };
+    document.getElementById('cx-stop').onclick = function () {
+      running = !running;
+      this.textContent = running ? '暂停脚本' : '继续脚本';
+      log(running ? '已继续' : '已暂停');
+      updatePanel();
+    };
+    muteBtn = document.getElementById('cx-mute');
+    muteBtn.onclick = toggleMute;
+    renderMuteBtn();
+    document.getElementById('cx-diag').onclick = diagnose;
+    document.addEventListener('keydown', function (e) {
+      if ((e.key === 'd' || e.key === 'D') && !e.ctrlKey && !e.metaKey && !e.altKey &&
+          !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) {
+        diagnose();
+      }
+    });
+  }
+
+  function detectItems() {
+    var nodes = document.querySelectorAll('a[target="_self"]');
+    items = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var a = nodes[i];
+      var title = a.title || '';
+      var text = (a.textContent || '').trim();
+      if (title === '考试' || text.indexOf('考试') >= 0) continue;
+      if (!a.getAttribute('href')) continue;
+      items.push(a);
+    }
+    log('识别到 ' + items.length + ' 个章节节点');
+  }
+
+  function detectCurrent() {
+    current = -1;
+    var m = location.search.match(/[?&]nodeId=(\d+)/);
+    var nodeId = m ? m[1] : '';
+    if (nodeId) {
+      for (var i = 0; i < items.length; i++) {
+        var href = items[i].getAttribute('href') || '';
+        if (href.indexOf('nodeId=' + nodeId) >= 0 || href.indexOf(nodeId) >= 0) {
+          current = i;
+          return;
+        }
+      }
+    }
+    var sels = ['a[target="_self"].on', 'a[target="_self"].active', 'a[target="_self"].current'];
+    for (var s = 0; s < sels.length; s++) {
+      var el = document.querySelector(sels[s]);
+      if (el) {
+        current = items.indexOf(el);
+        if (current >= 0) return;
+      }
+    }
+    var ids = location.href.match(/\d+/g) || [];
+    for (var k = 0; k < items.length; k++) {
+      var link = items[k].getAttribute('href') || '';
+      for (var j = 0; j < ids.length; j++) {
+        if (ids[j].length > 2 && link.indexOf(ids[j]) >= 0) {
+          current = k;
+          return;
+        }
+      }
+    }
+    if (current < 0 && items.length) current = 0;
+  }
+
+  function detectVideo() {
+    video = document.querySelector('video');
+    if (!video) {
+      var frames = document.querySelectorAll('iframe');
+      for (var i = 0; i < frames.length; i++) {
+        try {
+          var d = frames[i].contentDocument;
+          if (d && d.querySelector('video')) {
+            video = d.querySelector('video');
+            break;
+          }
+        } catch (e) { }
+      }
+    }
+    applyMute();
+    if (video && !video.dataset.cxBound) {
+      video.dataset.cxBound = '1';
+      video.addEventListener('ended', onEnded);
+      log('已绑定视频元素');
+    }
+  }
+
+  function tryPlay() {
+    if (!video || !running || switchPending) return;
+    if (video.paused || video.ended) {
+      var p;
+      try { p = video.play(); } catch (e) { p = Promise.reject(e); }
+      if (p && p.catch) {
+        p.catch(function () {
+          if (!video) return;
+          video.muted = true;
+          log('自动播放被拦截，已静音重试');
+          var p2 = video.play();
+          if (p2 && p2.then) {
+            p2.then(function () {
+              if (!muteEnabled) {
+                video.muted = false;
+                log('已恢复有声播放');
+              }
+            });
+          }
+          if (p2 && p2.catch) {
+            p2.catch(function (e2) {
+              log('静音播放仍失败：' + ((e2 && e2.message) || e2));
+            });
+          }
+        });
+      }
+    }
+  }
+
+  function onEnded() {
+    if (endedHandled || !running) return;
+    endedHandled = true;
+    var srcAtEnd = video ? (video.currentSrc || video.src || '') : '';
+    log('视频播放结束，等待平台处理…');
+    setTimeout(function () {
+      var newSrc = video ? (video.currentSrc || video.src || '') : '';
+      if (video && newSrc && newSrc !== srcAtEnd && !video.ended && !video.paused) {
+        log('检测到分段视频，继续播放，不跳章');
+        endedHandled = false;
+        return;
+      }
+      goNext();
+    }, CFG.nextDelay);
+  }
+
+  function goNext() {
+    if (current < 0 || !items.length) {
+      log('未定位当前章节，无法跳转');
+      endedHandled = false;
+      return;
+    }
+    if (current >= items.length - 1) {
+      log('全部章节播放完成，脚本停止');
+      running = false;
+      updatePanel();
+      return;
+    }
+    var next = items[current + 1];
+    log('跳转到下一章：' + (next.textContent || '').trim());
+    switchPending = true;
+    next.click();
+    setTimeout(function () {
+      switchPending = false;
+      endedHandled = false;
+      detectItems();
+      detectCurrent();
+      detectVideo();
+      log('已重新扫描（当前第 ' + (current + 1) + ' / ' + items.length + ' 章）');
+      updatePanel();
+    }, CFG.switchWaitMs);
+  }
+
+  function tick() {
+    if (!running) return;
+    if (!video) detectVideo();
+    if (!items.length) { detectItems(); detectCurrent(); }
+    if (video) {
+      if (video.muted !== muteEnabled) video.muted = muteEnabled;
+      tryPlay();
+      if (isFinite(video.duration) && video.duration > 0 &&
+          video.currentTime >= video.duration - 0.8) {
+        onEnded();
+      }
+    }
+    updatePanel();
+  }
+
+  function diagnose() {
+    var lines = [];
+    lines.push('URL: ' + location.href);
+    lines.push('jQuery: ' + (typeof window.jQuery !== 'undefined' ? window.jQuery.fn.jquery : '无'));
+    lines.push('video 数量: ' + document.querySelectorAll('video').length);
+    document.querySelectorAll('video').forEach(function (v, i) {
+      lines.push('  video[' + i + '] src=' + (v.currentSrc || v.src || '').slice(0, 120) +
+        ' paused=' + v.paused + ' dur=' + v.duration);
+    });
+    lines.push('iframe 数量: ' + document.querySelectorAll('iframe').length);
+    lines.push('a[target=_self] 数量: ' + document.querySelectorAll('a[target="_self"]').length);
+    document.querySelectorAll('a[target="_self"]').forEach(function (a, i) {
+      if (i >= 15) return;
+      lines.push('  [' + i + '] class=' + (a.className || '') + ' title=' + (a.title || '') +
+        ' text=' + (a.textContent || '').trim().slice(0, 30) + ' href=' + (a.getAttribute('href') || ''));
+    });
+    var report = lines.join('\n');
+    log('===== 诊断信息 =====');
+    report.split('\n').forEach(log);
+    console.log('[超贤刷课诊断]\n' + report);
+    alert('诊断信息已输出到脚本面板日志和浏览器控制台（F12）。\n如识别不准，请把面板日志内容复制给开发者。');
+  }
+
+  function init() {
+    if (/^\/user\/login/.test(location.pathname)) return;
+    try { muteEnabled = localStorage.getItem(CFG.muteKey) === '1'; } catch (e) { }
+    createPanel();
+    detectItems();
+    detectCurrent();
+    detectVideo();
+    log('脚本已启动');
+    updatePanel();
+    timer = setInterval(tick, CFG.pollMs);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
